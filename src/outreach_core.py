@@ -3,13 +3,19 @@
 import json
 import os
 import re
+from email.headerregistry import Address
+from urllib.parse import urljoin, urlparse
 
 BLOCKED_DOMAINS = {
     'sentry.io', 'wix.com', 'shopify.com', 'google.com', 'example.com',
     'domain.com', 'mysite.com', 'yourdomain.com', 'email.com', '2x.png', '3x.png'
 }
-BLOCKED_KEYWORDS = ['test', 'example', 'placeholder', 'mysite', 'yourdomain', 'template', 'globe@']
+BLOCKED_KEYWORDS = ['example', 'placeholder', 'mysite', 'yourdomain', 'template', 'globe@']
 BLOCKED_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.gif', '.svg', '.pdf', '.webp', '.css', '.js')
+
+# 'test' only counts as a whole word, so 'greatestsalon.com' is kept.
+TEST_WORD = re.compile(r'(?<![a-z])test(?![a-z])')
+AI_FIELDS = ("business_name", "email_subject", "email_message")
 
 EMAIL_REGEX = r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$"
 FULL_PLACEHOLDER_SUBJECTS = {"...", "Subject", "None", "null"}
@@ -24,10 +30,10 @@ def clean_emails(raw_emails):
     """
     clean = []
     for email in set(raw_emails):
-        email_lower = email.lower()
+        email_lower = re.sub(r'^(?:%[0-9a-f]{2})+', '', email.lower())
         if any(email_lower.endswith(ext) for ext in BLOCKED_EXTENSIONS):
             continue
-        if any(kw in email_lower for kw in BLOCKED_KEYWORDS):
+        if TEST_WORD.search(email_lower) or any(kw in email_lower for kw in BLOCKED_KEYWORDS):
             continue
         if "googlemail.com" in email_lower:
             email_lower = email_lower.replace("googlemail.com", "gmail.com")
@@ -46,6 +52,51 @@ def website_root(href):
         return None
     match = re.match(r"(https?://[^/\s]+)", href.lower())
     return match.group(1) if match else None
+
+
+def contact_links(page_url, hrefs):
+    """Absolute same-site links that look like contact/about pages, in page order."""
+    def host(url):
+        return (urlparse(url).hostname or "").removeprefix("www.")
+
+    links = []
+    for href in hrefs:
+        if not any(word in href.lower() for word in ("contact", "about", "reach", "get-in-touch")):
+            continue
+        try:
+            link = urljoin(page_url, href.strip())
+            same_site = link.startswith(("http://", "https://")) and host(link) == host(page_url)
+        except ValueError:
+            continue
+        if same_site and link not in links:
+            links.append(link)
+    return links
+
+
+def pick_ai_fields(ai_data):
+    """Keep only the text fields the AI is meant to write.
+
+    The prompt contains scraped website text, so the reply must never be able
+    to change the recipient, website or status of a lead.
+    """
+    return {
+        key: ai_data[key].strip()
+        for key in AI_FIELDS
+        if isinstance(ai_data.get(key), str) and ai_data[key].strip()
+    }
+
+
+def recipient_address(name, email):
+    """To-header address that is safe for names with commas, quotes or newlines."""
+    display_name = " ".join((name or "Team").split())
+    return Address(display_name=display_name, addr_spec=email)
+
+
+def csv_safe(value):
+    """Stop spreadsheets from running scraped text as a formula."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
 
 
 def is_valid_email_address(email):

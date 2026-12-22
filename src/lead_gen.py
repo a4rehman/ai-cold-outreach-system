@@ -1,8 +1,7 @@
 
 import os, re, json, asyncio, operator, warnings, csv, sys, random, smtplib
 sys.path.insert(0, os.path.dirname(__file__))
-from typing import TypedDict, List, Optional, Annotated
-from datetime import datetime
+from typing import Any, TypedDict, List, Annotated
 from email.message import EmailMessage
 
 from outreach_core import (
@@ -10,6 +9,10 @@ from outreach_core import (
     website_root,
     is_valid_email_address,
     is_valid_subject,
+    contact_links,
+    pick_ai_fields,
+    recipient_address,
+    csv_safe,
     load_processed_memory,
     save_processed_memory,
     next_output_filename,
@@ -45,11 +48,9 @@ if not OPENAI_API_KEY:
     # Fallback to check if it's named differently
     OPENAI_API_KEY = os.environ.get("openai_key")
 
-if not OPENAI_API_KEY:
-    print("❌ ERROR: OPENAI_API_KEY not found in .env file.")
-    sys.exit(1)
-
-client = OpenAI(api_key=OPENAI_API_KEY)
+# The dashboard can supply the key later, so a missing key is only an error
+# once a campaign starts (see run_pipeline).
+client = OpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 console = Console()
 
 # --- Workflow Settings ---
@@ -88,17 +89,36 @@ SMTP_PORT       = int(os.environ.get("SMTP_PORT", "587"))
 EMAIL_USER      = os.environ.get("EMAIL_USER")
 EMAIL_PASS      = os.environ.get("EMAIL_PASSWORD")
 
+# Set HEADLESS=true to hide the browser. Servers without a display need it.
+HEADLESS = os.environ.get("HEADLESS", "").strip().lower() in ("1", "true", "yes") or (
+    sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+)
+
 # --- State Definition ---
+def merge_reports(current, updates):
+    """Add new reports; replace the existing one when the website is the same."""
+    merged = list(current)
+    for report in updates:
+        for i, existing in enumerate(merged):
+            if existing["website"] == report["website"]:
+                merged[i] = report
+                break
+        else:
+            merged.append(report)
+    return merged
+
 class WorkflowState(TypedDict):
     discovered_urls: Annotated[List[str], operator.add]
     current_index: int
-    reports: Annotated[List[dict], operator.add]
+    reports: Annotated[List[dict], merge_reports]
     node_info: dict
     emails_sent: int
     failed_count: int
 
     output_json: str
     output_csv: str
+    # LangGraph drops any key that is not declared here
+    ui_callback: Any
 
 
 # --- Utility Functions ---
@@ -151,7 +171,7 @@ async def discover_leads(state: WorkflowState):
     ni = _node_info(state, "discover_leads", "🔍 Searching", "Scanning Google Maps...")
     print_dashboard({**state, "node_info": ni}, ui_callback=ui_cb)
     
-    processed_memory = load_memory()
+    processed_memory = load_memory() | set(state["discovered_urls"])
     cities = [
         "New York City", "Brooklyn", "Manhattan", "Chicago", "Los Angeles",
         "Houston", "Phoenix", "Philadelphia", "San Antonio", "San Diego",
@@ -162,8 +182,8 @@ async def discover_leads(state: WorkflowState):
     new_urls = []
     
     async with async_playwright() as p:
-        # Switching to headless=False so you can see if it's being blocked
-        browser = await p.chromium.launch(headless=False) 
+        # A visible browser lets you see if the search is being blocked
+        browser = await p.chromium.launch(headless=HEADLESS)
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             viewport={'width': 1280, 'height': 720}
@@ -227,7 +247,7 @@ async def scrape_website(state: WorkflowState):
     urls = state["discovered_urls"]
     idx = state["current_index"]
     ui_cb = state.get("ui_callback")
-    if idx >= len(urls): return state
+    if idx >= len(urls): return {}
 
     url = urls[idx]
     ni = _node_info(state, "scrape_website", "🌐 Scraping", f"Fetching {url}")
@@ -236,25 +256,18 @@ async def scrape_website(state: WorkflowState):
     scrape_data = {"website": url, "text": "", "emails": [], "status": "pending"}
     
     async def get_emails_from_url(client_http, target_url):
-        try:
-            resp = await client_http.get(target_url, timeout=10.0)
-            emails = re.findall(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', resp.text)
-            emails = clean_emails(set(emails))
+        resp = await client_http.get(target_url, timeout=10.0)
+        resp.raise_for_status()
+        emails = re.findall(r'[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}', resp.text)
+        emails = clean_emails(set(emails))
 
-            # Extract links to contact/about pages
-            soup = BeautifulSoup(resp.text, "html.parser")
-            subpages = []
-            for a in soup.find_all('a', href=True):
-                href = a['href'].lower()
-                if any(word in href for word in ['contact', 'about', 'reach', 'get-in-touch']):
-                    if href.startswith('/'):
-                        subpages.append(target_url.rstrip('/') + href)
-                    elif href.startswith('http') and target_url in href:
-                        subpages.append(href)
-            
-            return clean_emails, subpages, soup.stripped_strings
-        except:
-            return [], [], []
+        # Extract links to contact/about pages
+        soup = BeautifulSoup(resp.text, "html.parser")
+        subpages = contact_links(str(resp.url), [a['href'] for a in soup.find_all('a', href=True)])
+
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        return emails, subpages, list(soup.stripped_strings)
 
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0"}) as client_http:
@@ -263,17 +276,20 @@ async def scrape_website(state: WorkflowState):
             
             # If no emails, try subpages
             if not emails and subpages:
-                for subpage in list(set(subpages))[:3]: # Check up to 3 subpages
-                    sub_emails, _, _ = await get_emails_from_url(client_http, subpage)
+                for subpage in subpages[:3]: # Check up to 3 subpages
+                    try:
+                        sub_emails, _, _ = await get_emails_from_url(client_http, subpage)
+                    except Exception:
+                        continue
                     if sub_emails:
                         emails.extend(sub_emails)
                         break
             
-            scrape_data["emails"] = list(set(emails))
+            scrape_data["emails"] = emails
             
         ni = _node_info(state, "scrape_website", "✅ Done", f"Found {len(scrape_data['emails'])} valid email(s)")
-    except:
-        ni = _node_info(state, "scrape_website", "⚠️ Failed", "Scraping error")
+    except Exception as e:
+        ni = _node_info(state, "scrape_website", "⚠️ Failed", f"Scraping error: {type(e).__name__}")
         scrape_data["status"] = "scrape_failed"
 
     reports = [scrape_data]
@@ -357,13 +373,17 @@ async def analyze_with_ai(state: WorkflowState):
                 response_format={ "type": "json_object" }
             )
             ai_data = json.loads(response.choices[0].message.content)
-            report.update(ai_data)
+            fields = pick_ai_fields(ai_data)
+            if "email_subject" not in fields or "email_message" not in fields:
+                raise ValueError("AI reply has no subject or message")
+            report.update(fields)
             ni = _node_info(state, "analyze_with_ai", "✅ Done", "Analysis complete")
             return {"reports": [report], "node_info": ni}
-        except:
+        except Exception as e:
+            error = type(e).__name__
             await asyncio.sleep((attempt + 1) * 3)
-            
-    ni = _node_info(state, "analyze_with_ai", "❌ Failed", "AI unreachable")
+
+    ni = _node_info(state, "analyze_with_ai", "❌ Failed", f"AI error: {error}")
     report["status"] = "ai_failed"
     return {"node_info": ni, "failed_count": state["failed_count"] + 1}
 
@@ -396,14 +416,14 @@ async def validate_with_ai(state: WorkflowState):
             
             # Apply improvements
             report["validation_results"] = val_data
-            if val_data.get("improved_subject"):
-                report["email_subject"] = val_data["improved_subject"]
-            if val_data.get("improved_message"):
-                report["email_message"] = val_data["improved_message"]
+            report.update(pick_ai_fields({
+                "email_subject": val_data.get("improved_subject"),
+                "email_message": val_data.get("improved_message"),
+            }))
             
             ni = _node_info(state, "validate_with_ai", "✅ Done", f"Quality: {val_data.get('is_good')}")
             return {"reports": [report], "node_info": ni}
-        except:
+        except Exception:
             await asyncio.sleep(2)
             
     ni = _node_info(state, "validate_with_ai", "⚠️ Warning", "Validation failed, using original")
@@ -434,7 +454,7 @@ async def send_email_node(state: WorkflowState):
         return {"node_info": ni}
 
     # --- VALIDATION: Subject ---
-    subject = report.get("email_subject", "").strip()
+    subject = " ".join((report.get("email_subject") or "").split())
     if not is_valid_subject(subject):
         ni = _node_info(state, "send_email", "⏭ Skipped", "Invalid or missing subject")
         report["status"] = "invalid_subject"
@@ -450,8 +470,7 @@ async def send_email_node(state: WorkflowState):
         msg['From'] = f"Abdul Rehman <{EMAIL_USER}>"
         
         # Use business name in To field for a professional look
-        biz_name = report.get("business_name", "Team").replace('"', '').replace('<', '').replace('>', '')
-        msg['To'] = f"{biz_name} <{target_email}>"
+        msg['To'] = recipient_address(report.get("business_name"), target_email)
 
         with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
             server.starttls()
@@ -462,7 +481,7 @@ async def send_email_node(state: WorkflowState):
         return {"emails_sent": state["emails_sent"] + 1, "node_info": _node_info(state, "send_email", "✅ Sent", "Email delivered")}
     except Exception as e:
         report["status"] = "email_failed"
-        return {"failed_count": state["failed_count"] + 1, "node_info": _node_info(state, "send_email", "❌ Error", "SMTP failed")}
+        return {"failed_count": state["failed_count"] + 1, "node_info": _node_info(state, "send_email", "❌ Error", f"SMTP failed: {type(e).__name__}")}
 
 async def save_progress(state: WorkflowState):
     if not state.get("reports"):
@@ -470,7 +489,9 @@ async def save_progress(state: WorkflowState):
         
     ni = _node_info(state, "save_progress", "💾 Saving", "Updating files...")
     report = state["reports"][-1]
-    save_memory(report["website"]) 
+    # Leads that failed because of the AI or SMTP stay available for the next run
+    if report.get("status") not in ("ai_failed", "email_failed"):
+        save_memory(report["website"])
     
     output_json = state.get("output_json", OUTPUT_FILE)
     output_csv = state.get("output_csv", CSV_FILE)
@@ -489,11 +510,13 @@ async def save_progress(state: WorkflowState):
             writer = csv.writer(f)
             if not file_exists:
                 writer.writerow(["Name", "Email", "Message", "Website", "Status"])
-            writer.writerow([report.get("business_name", "Unknown"), report.get("emails")[0] if report.get("emails") else "N/A", report.get("email_message"), report.get("website"), report.get("status")])
+            row = [report.get("business_name", "Unknown"), report["emails"][0] if report.get("emails") else "N/A", report.get("email_message"), report.get("website"), report.get("status")]
+            writer.writerow([csv_safe(value) for value in row])
             
         ni = _node_info(state, "save_progress", "✅ Done", f"Saved to {os.path.basename(output_csv)}")
 
-    except: ni = _node_info(state, "save_progress", "❌ Error", "Write error")
+    except Exception as e:
+        ni = _node_info(state, "save_progress", "❌ Error", f"Write error: {type(e).__name__}")
 
     return {"current_index": state["current_index"] + 1, "node_info": ni}
 
@@ -508,14 +531,22 @@ def build_graph():
     g.add_node("save_progress", save_progress)
 
     g.set_entry_point("discover_leads")
-    g.add_edge("discover_leads", "scrape_website")
+
+    def has_new_leads(state):
+        # Nothing new to work on: stop instead of searching forever
+        return "scrape_website" if state["current_index"] < len(state["discovered_urls"]) else END
+
+    g.add_conditional_edges("discover_leads", has_new_leads)
     g.add_edge("scrape_website", "analyze_with_ai")
     g.add_edge("analyze_with_ai", "validate_with_ai")
     g.add_edge("validate_with_ai", "send_email")
     g.add_edge("send_email", "save_progress")
     
     def should_continue(state):
-        if state["emails_sent"] >= TARGET:
+        # Without SMTP credentials nothing is ever sent, so count leads instead
+        sending = bool(EMAIL_USER and EMAIL_PASS)
+        done = state["emails_sent"] if sending else state["current_index"]
+        if done >= TARGET:
             return END
         if state["current_index"] < len(state["discovered_urls"]):
             return "scrape_website"
@@ -525,6 +556,9 @@ def build_graph():
     return g.compile()
 
 async def run_pipeline(target_override=None, ui_callback=None):
+    if client is None:
+        raise RuntimeError("OPENAI_API_KEY is missing. Add it to .env or enter it in the dashboard.")
+
     # Ensure data directory exists
     os.makedirs(DATA_DIR, exist_ok=True)
     
@@ -555,8 +589,8 @@ async def run_pipeline(target_override=None, ui_callback=None):
     }
 
     try:
-        await app.ainvoke(initial_state)
-    except Exception as e:
-        console.print(f"\n[bold red]FATAL ERROR:[/] {e}")
-    console.rule("[bold green]SESSION COMPLETE[/bold green]")
+        # Each lead takes 5 steps, and older LangGraph versions stop after 25
+        return await app.ainvoke(initial_state, {"recursion_limit": 10_000})
+    finally:
+        console.rule("[bold green]SESSION COMPLETE[/bold green]")
 

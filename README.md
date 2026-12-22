@@ -5,17 +5,17 @@ A professional, LangGraph-orchestrated pipeline for discovering beauty salons, a
 ## 📁 Project Structure
 
 ```text
-cold_mail/
+ai-cold-outreach-system/
 ├── data/               # Persistent storage for results and memory
-│   ├── lead_gen_results.json
-│   ├── leads_for_google_sheets.csv
+│   ├── lead_gen_results(1).json
+│   ├── leads_for_google_sheets(1).csv
 │   └── processed_leads.json
-├── docs/               # Documentation and workflow graphs
-│   ├── workflow_graph.mmd
-│   └── workflow_graph.png
 ├── src/                # Core application logic
-│   └── lead_gen.py
-├── main.py             # Entry point
+│   ├── lead_gen.py     # LangGraph pipeline
+│   └── outreach_core.py # Email, link and file helpers
+├── main.py             # Command line entry point
+├── streamlit_app.py    # Dashboard
+├── test_*.py           # Tests (no network, no real emails)
 ├── .env                # API keys and credentials (ignored by git)
 ├── .gitignore          # Git exclusion rules
 └── requirements.txt    # Project dependencies
@@ -45,14 +45,27 @@ cold_mail/
     # SMTP Config (Optional for sending emails)
     EMAIL_USER=your_email@gmail.com
     EMAIL_PASSWORD=your_app_password
+    # Optional: hide the browser window
+    HEADLESS=true
     ```
 
 3.  **Run the Pipeline**:
     ```bash
     python main.py
     ```
+    Or use the dashboard (Python 3.11 or newer):
+    ```bash
+    streamlit run streamlit_app.py
+    ```
+    If `EMAIL_USER` and `EMAIL_PASSWORD` are set, emails are sent to real businesses without asking first. Leave them out to only draft emails.
+
+4.  **Run the tests**:
+    ```bash
+    pip install pytest
+    python -m pytest
+    ```
 
 ## 📊 Output
-- Results are saved to `data/lead_gen_results.json`.
-- A CSV ready for Google Sheets is generated at `data/leads_for_google_sheets.csv`.
+- Results are saved to `data/lead_gen_results(N).json`, with a new number for each run.
+- A CSV ready for Google Sheets is generated at `data/leads_for_google_sheets(N).csv`.
 - Processed URLs are stored in `data/processed_leads.json` to avoid duplicates in future runs.

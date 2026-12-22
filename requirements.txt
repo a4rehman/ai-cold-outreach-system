@@ -3,7 +3,7 @@ python-dotenv
 playwright
 beautifulsoup4
 httpx
-langgraph
+langgraph>=0.2
 rich
 streamlit
 pandas
