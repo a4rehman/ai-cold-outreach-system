@@ -14,6 +14,10 @@ from outreach_core import (
     load_processed_memory,
     save_processed_memory,
     next_output_filename,
+    contact_links,
+    csv_safe,
+    pick_ai_fields,
+    recipient_address,
 )
 
 
@@ -91,6 +95,35 @@ def test_next_output_filename_increments():
         open(first, "w").close()
         second = next_output_filename(td, "results", ".json")
         assert os.path.basename(second) == "results(2).json"
+
+
+def test_clean_emails_only_blocks_test_as_a_word():
+    assert clean_emails(["hi@greatestsalon.com", "test@salon.com"]) == ["hi@greatestsalon.com"]
+
+
+def test_clean_emails_strips_url_encoding():
+    assert clean_emails(["%20info@salon.com"]) == ["info@salon.com"]
+
+
+def test_contact_links_keep_case_and_stay_on_site():
+    hrefs = ["/Contact-Us", "about.html", "https://www.a.com/reach", "https://other.com/contact", "/prices", "mailto:contact@a.com"]
+    assert contact_links("https://a.com/en/", hrefs) == [
+        "https://a.com/Contact-Us", "https://a.com/en/about.html", "https://www.a.com/reach",
+    ]
+
+
+def test_pick_ai_fields_ignores_everything_else():
+    assert pick_ai_fields({"business_name": " A ", "email_subject": None, "emails": ["x@evil.com"]}) == {"business_name": "A"}
+
+
+def test_recipient_address_is_safe():
+    assert recipient_address("Hair,\nNails", "a@b.com").display_name == "Hair, Nails"
+    assert recipient_address(None, "a@b.com").display_name == "Team"
+
+
+def test_csv_safe():
+    assert csv_safe("=1+1") == "'=1+1"
+    assert csv_safe("Salon") == "Salon"
 
 
 if __name__ == "__main__":

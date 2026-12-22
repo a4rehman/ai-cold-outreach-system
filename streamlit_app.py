@@ -1,5 +1,6 @@
 import streamlit as st
 import asyncio
+import sys
 import pandas as pd
 import os
 import json
@@ -44,6 +45,13 @@ st.markdown("""
     }
 </style>
 """, unsafe_allow_html=True)
+
+def run_async(coro):
+    """Run a coroutine; on Windows, Playwright needs the Proactor event loop."""
+    if sys.platform == "win32":
+        with asyncio.Runner(loop_factory=asyncio.ProactorEventLoop) as runner:
+            return runner.run(coro)
+    return asyncio.run(coro)
 
 # --- Session State ---
 if 'is_running' not in st.session_state:
@@ -123,17 +131,18 @@ def update_metrics(state):
     progress_placeholder.metric("Current Lead", f"{state.get('current_index', 0)}/{target_count}")
 
 # Dashboard table area
-status_container = st.container()
+status_area = st.empty()
 results_area = st.empty()
 
 def ui_callback(state):
     st.session_state.pipeline_state = state
     update_metrics(state)
     
-    with status_container:
+    # Redraw in place; a plain container would add a new block on every update
+    with status_area.container():
         st.subheader("Workflow Status")
         ni = state.get("node_info", {})
-        cols = st.columns(len(ni))
+        cols = st.columns(max(len(ni), 1))
         for i, (node, info) in enumerate(ni.items()):
             with cols[i % len(cols)]:
                 st.markdown(f"**{node.replace('_', ' ').title()}**")
@@ -142,10 +151,9 @@ def ui_callback(state):
     # Update results table
     if state.get("reports"):
         df = pd.DataFrame(state["reports"])
-        if 'email_message' in df.columns:
-            # Show only relevant columns in preview
-            cols_to_show = ["business_name", "website", "status"]
-            results_area.table(df[cols_to_show].tail(10))
+        # Show only relevant columns in preview; failed leads have no business name
+        cols_to_show = ["business_name", "website", "status"]
+        results_area.table(df.reindex(columns=cols_to_show).fillna("").tail(10))
 
 # --- Execution ---
 if not st.session_state.is_running:
@@ -160,13 +168,14 @@ if st.session_state.is_running:
         st.rerun()
 
     # Run the async pipeline
-    async def run_app():
-        await lead_gen.run_pipeline(target_override=target_count, ui_callback=ui_callback)
-        st.session_state.is_running = False
+    try:
+        run_async(lead_gen.run_pipeline(target_override=target_count, ui_callback=ui_callback))
         st.success("Campaign Complete!")
         st.balloons()
-
-    asyncio.run(run_app())
+    except Exception as e:
+        st.error(f"Campaign stopped: {e}")
+    finally:
+        st.session_state.is_running = False
 
 # --- Results Tab ---
 st.markdown("---")
